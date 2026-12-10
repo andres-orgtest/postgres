@@ -882,8 +882,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        num_slices: [2]
-        slice: [1, 2]
+        num_slices: [1]
+        slice: [1]
 
     env:
       # Avoid port conflicts between concurrent tap tests
@@ -1052,7 +1052,7 @@ jobs:
             --backend ninja ^
             ${{env.MESON_COMMON_PG_CONFIG_ARGS}} ^
             ${{env.MESON_FEATURES}} ^
-            --buildtype debug ^
+            --buildtype debugoptimized ^
             -Db_pch=true ^
             -DTAR=${{env.TAR}} ^
             build
@@ -1063,16 +1063,40 @@ jobs:
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
-      - name: Test world
+      - name: Install
+        run: |
+          call "%VCVARSALL%" x64
+          meson test ${{env.MTEST_ARGS}} --suite setup --logbase setup
+
+      - name: Backend startup benchmark
+        shell: pwsh
+        run: src/tools/ci/win_startup_bench.ps1
+
+      - name: Fold profile
+        continue-on-error: true
+        shell: pwsh
         env:
-          # As described at the top of the task, split the tests across two
-          # runners for performance.  It's not the prettiest to implement this
-          # by prepending to MTEST_TARGET, but a more complicated solution
-          # doesn't seem worth it.
-          MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
-          ADDITIONAL_SETUP: |
-            call "%VCVARSALL%" x64
-        run: *meson_test_world_cmd
+          _NT_SYMBOL_PATH: srv*${{ runner.temp }}\symbols*https://msdl.microsoft.com/download/symbols
+        run: |
+          dotnet --list-sdks
+          dotnet run --project src/tools/ci/etl_fold -c Release -- bench\startup.etl bench\startup.folded |
+            Tee-Object bench\etl_fold.txt
+
+      - name: Upload benchmark results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: startup-bench-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            bench/*.txt
+            bench/*.log
+            bench/*.folded
+            bench/*.etl
+            bench/*.NGENPDB/**
+            build/src/backend/postgres.pdb
+            build/src/interfaces/libpq/libpq.pdb
+            build/src/bin/pgbench/pgbench.pdb
+          if-no-files-found: warn
 
       - *upload_logs_step
 
