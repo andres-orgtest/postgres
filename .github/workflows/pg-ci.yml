@@ -57,6 +57,7 @@ env:
   # (e.g. --suite regress to only run the main regression tests).
   MTEST_TARGET:
 
+  PG_TEST_JOB_ACCOUNTING: 1
   PGCTLTIMEOUT: 120  # avoids spurious failures during parallel tests
   TEMP_CONFIG: ${{ github.workspace }}/src/tools/ci/pg_ci_base.conf
   PG_TEST_EXTRA: kerberos ldap ssl libpq_encryption load_balance oauth
@@ -437,7 +438,7 @@ jobs:
       # Note that this is used for both meson and autoconf builds
       - &upload_logs_step
         name: Upload logs
-        if: failure() && !cancelled()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: logs-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -448,6 +449,8 @@ jobs:
               **/crashlog-*.txt
               build/**/meson-logs/**
               **/config.log
+              cpu-instr/**
+              **/job_accounting.json
           if-no-files-found: ignore
 
 
@@ -1063,6 +1066,27 @@ jobs:
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
+      - &windows_cpu_instr_start_step
+        name: Start CPU instrumentation
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force cpu-instr | Out-Null
+          logman start pgproc -ets -p Microsoft-Windows-Kernel-Process 0x10 0xff `
+            -o "$PWD\cpu-instr\proc.etl" -bs 1024 -nb 16 256 -max 4096
+          # Don't let typeperf inherit the step's output handles, so the step
+          # can finish while it keeps running.
+          Start-Process -WindowStyle Hidden -FilePath typeperf `
+            -RedirectStandardOutput cpu-instr\typeperf.out `
+            -RedirectStandardError cpu-instr\typeperf.err -ArgumentList @(
+            '"\Processor(_Total)\% Processor Time"',
+            '"\Processor(_Total)\% Privileged Time"',
+            '"\System\Processor Queue Length"',
+            '"\PhysicalDisk(*)\Avg. Disk Queue Length"',
+            '"\PhysicalDisk(*)\Disk Transfers/sec"',
+            '-si', '1', '-f', 'CSV', '-y',
+            '-o', "`"$PWD\cpu-instr\counters.csv`"")
+
       - name: Test world
         env:
           # As described at the top of the task, split the tests across two
@@ -1073,6 +1097,21 @@ jobs:
           ADDITIONAL_SETUP: |
             call "%VCVARSALL%" x64
         run: *meson_test_world_cmd
+
+      - &windows_cpu_instr_stop_step
+        name: Stop CPU instrumentation
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Stop-Process -Name typeperf -ErrorAction SilentlyContinue
+          logman query pgproc -ets
+          logman stop pgproc -ets
+          tracerpt cpu-instr\proc.etl -o cpu-instr\proc.xml -of XML -lr -y
+          python src/tools/ci/win_cpu_instr.py cpu-instr\proc.xml cpu-instr\processes.csv |
+            Tee-Object cpu-instr\summary.txt
+          Compress-Archive -Path cpu-instr\proc.xml -DestinationPath cpu-instr\proc-xml.zip
+          Remove-Item cpu-instr\proc.xml, cpu-instr\proc.etl
 
       - *upload_logs_step
 
@@ -1184,8 +1223,12 @@ jobs:
       - *ccache_decide_save_step
       - *ccache_save_step
 
+      - *windows_cpu_instr_start_step
+
       - name: Test world
         run: *meson_test_world_cmd
+
+      - *windows_cpu_instr_stop_step
 
       - *upload_logs_step
 
