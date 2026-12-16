@@ -991,9 +991,9 @@ jobs:
 
   # Job: Windows - Visual Studio
   #
-  # TESTING: run all tests in one job on each kind of runner, once with
-  # meson's default test concurrency (one test per CPU) and once with 4
-  # tests at a time.
+  # TESTING: run all tests in one job on the 8 and 16 core larger runners,
+  # with the write cache of the workspace's disk disabled, so that Windows
+  # doesn't send flush requests to it.
   windows-vs:
     name: Windows - Visual Studio - ${{ matrix.runner }} - ${{ matrix.concurrency }} tests at once
     needs: [setup, sanity-check]
@@ -1008,11 +1008,9 @@ jobs:
       fail-fast: false
       matrix:
         runner:
-          - windows-2025
-          - hosted-windows-2025-4core
           - hosted-windows-2025-8core
           - hosted-windows-2025-16core
-        concurrency: [default, 4]
+        concurrency: [default]
 
     env:
       # Avoid port conflicts between concurrent tap tests
@@ -1226,6 +1224,105 @@ jobs:
           fltmc filters
           fltmc instances -v C:
           echo ::endgroup::
+
+      - name: Create the initdb template
+        run: |
+          set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
+          meson test ${{env.MTEST_ARGS}} --suite setup --logbase setup-bench
+
+      # Time copying and deleting the initdb template as the TAP tests do, one
+      # at a time and 16 at a time, on the workspace's volume.
+      - name: Disk benchmark, write cache enabled
+        shell: python
+        run: &disk_bench_cmd |
+          import os, statistics, subprocess, time
+          src = os.path.abspath(r'build\tmp_install\initdb-template')
+          dst = os.path.abspath('disktest')
+          copy = lambda d: subprocess.Popen(['robocopy', '/E', '/NJS', '/NJH', '/NFL', '/NDL', '/NP', src, d], stdout=subprocess.DEVNULL)
+          delete = lambda d: subprocess.Popen(['cmd', '/c', 'rmdir', '/s', '/q', d])
+          def wait_copy(p):
+              if p.wait() >= 8:
+                  raise RuntimeError(f'robocopy failed with exit code {p.returncode}')
+          def wait_delete(p, d):
+              p.wait()
+              if os.path.exists(d):
+                  raise RuntimeError(f'could not delete {d}')
+          res = {'copy': [], 'delete': [], 'copy16': [], 'delete16': []}
+          for i in range(3):
+              d = rf'{dst}\s{i}'
+              start = time.monotonic(); wait_copy(copy(d)); res['copy'].append(time.monotonic() - start)
+              start = time.monotonic(); wait_delete(delete(d), d); res['delete'].append(time.monotonic() - start)
+          for r in range(2):
+              ds = [rf'{dst}\p{r}-{i}' for i in range(16)]
+              start = time.monotonic()
+              for p in [copy(d) for d in ds]:
+                  wait_copy(p)
+              res['copy16'].append(time.monotonic() - start)
+              start = time.monotonic()
+              for p, d in [(delete(d), d) for d in ds]:
+                  wait_delete(p, d)
+              res['delete16'].append(time.monotonic() - start)
+          print('copy, 1 at a time: ' + ' '.join(f'{x:.2f}s' for x in res['copy']))
+          print('delete, 1 at a time: ' + ' '.join(f'{x:.2f}s' for x in res['delete']))
+          print('16 copies at once: ' + ' '.join(f'{x:.2f}s' for x in res['copy16']))
+          print('16 deletes at once: ' + ' '.join(f'{x:.2f}s' for x in res['delete16']))
+
+      # Like unchecking "Enable write caching on the device" in the device
+      # manager.  For a disk without a write cache, Windows doesn't send flush
+      # requests.
+      - name: Disable the write cache
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+          using Microsoft.Win32.SafeHandles;
+          public static class DiskCache {
+              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inBuf, int inSize, byte[] outBuf, int outSize, out int returned, IntPtr overlapped);
+              const uint GET = 0x740d4, SET = 0x7c0d8;  // IOCTL_DISK_{GET,SET}_CACHE_INFORMATION
+              // DISK_CACHE_INFORMATION is 24 bytes, WriteCacheEnabled is at offset 2
+              public static bool Get(int disk) {
+                  using (var h = Open(disk)) {
+                      byte[] buf = new byte[24]; int n;
+                      if (!DeviceIoControl(h, GET, null, 0, buf, buf.Length, out n, IntPtr.Zero))
+                          throw new Win32Exception();
+                      return buf[2] != 0;
+                  }
+              }
+              public static void SetWriteCache(int disk, bool enabled) {
+                  using (var h = Open(disk)) {
+                      byte[] buf = new byte[24]; int n;
+                      if (!DeviceIoControl(h, GET, null, 0, buf, buf.Length, out n, IntPtr.Zero))
+                          throw new Win32Exception();
+                      buf[2] = (byte) (enabled ? 1 : 0);
+                      if (!DeviceIoControl(h, SET, buf, buf.Length, null, 0, out n, IntPtr.Zero))
+                          throw new Win32Exception();
+                  }
+              }
+              static SafeFileHandle Open(int disk) {
+                  // GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING
+                  var h = CreateFile(@"\\.\PhysicalDrive" + disk, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                  if (h.IsInvalid)
+                      throw new Win32Exception();
+                  return h;
+              }
+          }
+          '@
+          $disk = (Get-Partition -DriveLetter $env:GITHUB_WORKSPACE[0]).DiskNumber
+          "workspace is on disk $disk, write cache enabled: $([DiskCache]::Get($disk))"
+          [DiskCache]::SetWriteCache($disk, $false)
+          $enabled = [DiskCache]::Get($disk)
+          "write cache enabled after disabling it: $enabled"
+          if ($enabled) { throw 'could not disable the write cache' }
+          Get-PhysicalDisk | Get-StorageAdvancedProperty | Format-Table -AutoSize | Out-String -Width 200
+
+      - name: Disk benchmark, write cache disabled
+        shell: python
+        run: *disk_bench_cmd
 
       - name: Start disk counters
         id: diskperf
