@@ -991,9 +991,11 @@ jobs:
 
   # Job: Windows - Visual Studio
   #
-  # TESTING: on each kind of runner, run all tests twice in the same job,
-  # once with meson's default test concurrency (one test per CPU) and once
-  # with 4 tests at a time.  Half of the jobs start with each.
+  # TESTING: build twice, in the workspace (NTFS) and on a ReFS partition
+  # made by shrinking the workspace's volume, and run all tests from both in
+  # the same job, on the standard and the 8 and 16 core runners, with both
+  # Windows versions.  The ReFS run goes first, so that the cold cache of the
+  # first run, which has cost it up to about 3%, counts against ReFS.
   windows-vs:
     name: Windows - Visual Studio - ${{ matrix.runner }} - ${{ matrix.order }}
     needs: [setup, sanity-check]
@@ -1006,13 +1008,15 @@ jobs:
 
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &windows_refs_matrix
         runner:
+          - windows-2022
           - windows-2025
-          - hosted-windows-2025-4core
+          - hosted-windows-2022-8core
           - hosted-windows-2025-8core
+          - hosted-windows-2022-16core
           - hosted-windows-2025-16core
-        order: [nproc-first, 4-first]
+        order: [refs-first]
 
     env:
       # Avoid port conflicts between concurrent tap tests
@@ -1188,6 +1192,37 @@ jobs:
           if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
           Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
 
+      # Shrink the workspace's volume (D: on the standard runners, C: on the
+      # larger ones) by 100 GB and use the space for a ReFS partition, R:.
+      # Shrink without asking Get-PartitionSupportedSize first, which took up
+      # to 107s, to see what the repartitioning itself costs.
+      - &windows_create_refs_step
+        name: Create ReFS volume
+        shell: pwsh
+        run: |
+          $drive = $env:GITHUB_WORKSPACE[0]
+          $p = Get-Partition -DriveLetter $drive
+          Get-Partition -DiskNumber $p.DiskNumber | Format-Table -AutoSize | Out-String -Width 200
+          $total = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            $t = Measure-Command { Resize-Partition -DriveLetter $drive -Size ($p.Size - 100GB) }
+          } catch {
+            $sup = Get-PartitionSupportedSize -DriveLetter $drive
+            '{0}: {1:N1} GB, can be resized to {2:N1} .. {3:N1} GB' -f $drive, ($p.Size / 1GB), ($sup.SizeMin / 1GB), ($sup.SizeMax / 1GB)
+            throw
+          }
+          'shrinking {0}: by 100 GB took {1:N1}s' -f $drive, $t.TotalSeconds
+          New-Partition -DiskNumber $p.DiskNumber -UseMaximumSize -DriveLetter R | Format-Table -AutoSize | Out-String -Width 200
+          Format-Volume -DriveLetter R -FileSystem ReFS -NewFileSystemLabel refs -Confirm:$false | Format-Table -AutoSize | Out-String -Width 200
+          'repartitioning took {0:N1}s in total' -f $total.Elapsed.TotalSeconds
+          # As for the workspace, see "Grant workspace ACL to runner user"
+          icacls R:\ /grant "${env:USERNAME}:(OI)(CI)F" /Q
+          if ($LASTEXITCODE) { throw 'icacls failed' }
+          Get-Partition -DiskNumber $p.DiskNumber | Format-Table -AutoSize | Out-String -Width 200
+          fsutil fsinfo refsinfo R:
+          fltmc instances -v R:
+          exit 0
+
       - name: Configure
         run: |
           call "%VCVARSALL%" x64
@@ -1198,17 +1233,81 @@ jobs:
             --buildtype debug ^
             -Db_pch=true ^
             -DTAR=${{env.TAR}} ^
-            build
+            build || exit 1
+          meson setup ^
+            --backend ninja ^
+            ${{env.MESON_COMMON_PG_CONFIG_ARGS}} ^
+            ${{env.MESON_FEATURES}} ^
+            --buildtype debug ^
+            -Db_pch=true ^
+            -DTAR=${{env.TAR}} ^
+            R:\build
 
-      - name: Build
+      - name: Build (NTFS)
         run: |
           call "%VCVARSALL%" x64
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
+      - name: Build (ReFS)
+        run: |
+          call "%VCVARSALL%" x64
+          ninja -C R:\build ${{env.MBUILD_TARGET}} || exit 1
+
+      # Whether copying the initdb template on ReFS uses block cloning: for
+      # the largest files, whether the copy's extents are shared (RefCount
+      # above 1).  ReFS frees space lazily, so free space doesn't tell.  This
+      # only gathers information, so don't let it stop the job.
+      - name: Check block cloning on ReFS
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $env:PATH = "C:\Program Files\OpenSSL\bin;$env:PATH"
+          meson test --print-errorlogs --no-rebuild -C R:\build --suite setup --logbase setup-clone
+          if ($LASTEXITCODE) { throw 'creating the initdb template failed' }
+          $src = 'R:\build\tmp_install\initdb-template'
+          $files = Get-ChildItem -Recurse -File $src
+          'template: {0} files, {1:N1} MB' -f $files.Count, (($files | Measure-Object -Sum Length).Sum / 1MB)
+          'robocopy {0}' -f (Get-Item "$env:SystemRoot\System32\robocopy.exe").VersionInfo.FileVersion
+          $help = robocopy /? | Out-String
+          $help -split "`n" | Where-Object { $_ -match 'clon' } | ForEach-Object { "  $($_.Trim())" }
+          $largest = $files | Sort-Object Length -Descending | Select-Object -First 3
+          $methods = @('robocopy', 'Copy-Item')
+          if ($help -match '/NOCLONE') { $methods += 'robocopy /NOCLONE' }
+          foreach ($method in $methods) {
+            $dst = 'R:\clonetest-' + ($method -replace '\W', '')
+            $t = Measure-Command {
+              if ($method -like 'robocopy*') {
+                # Not "$extra = if ...": that turns a one-element array into a
+                # string, which @extra splats character by character.
+                $extra = @()
+                if ($method -eq 'robocopy /NOCLONE') { $extra = @('/NOCLONE') }
+                $out = robocopy $src $dst /E /NJS /NJH /NFL /NDL /NP @extra | Out-String
+                # Measure-Command discards output, so print with Write-Host
+                if ($LASTEXITCODE -ge 8) { Write-Host $out; throw "$method failed with exit code $LASTEXITCODE" }
+              } else {
+                Copy-Item -Recurse $src $dst
+              }
+            }
+            '{0}: {1:N2}s' -f $method, $t.TotalSeconds
+            foreach ($f in $largest) {
+              $copy = $dst + $f.FullName.Substring($src.Length)
+              $out = fsutil file queryExtentsAndRefCounts $copy | Out-String
+              $refs = [regex]::Matches($out, 'RefCount:\s*0x([0-9a-fA-F]+)') | ForEach-Object { [Convert]::ToInt64($_.Groups[1].Value, 16) }
+              if ($refs) {
+                '  {0} ({1:N1} MB): extent refcounts {2}' -f $f.Name, ($f.Length / 1MB), (($refs | Sort-Object -Unique) -join ',')
+              } else {
+                "  $($f.Name): no refcounts in fsutil output:"; $out
+              }
+            }
+            Remove-Item -Recurse -Force $dst
+          }
+          exit 0
+
       # TESTING: show the disk setup and record disk and cache counters while
       # the tests run.
-      - name: Disk info
+      - &windows_disk_info_step
+        name: Disk info
         shell: pwsh
         run: |
           echo ::group::volumes
@@ -1217,35 +1316,36 @@ jobs:
           Get-PhysicalDisk | Format-Table DeviceId,FriendlyName,MediaType,BusType,Size -AutoSize | Out-String -Width 200
           Get-PhysicalDisk | Get-StorageAdvancedProperty | Format-Table -AutoSize | Out-String -Width 200
           echo ::endgroup::
+          $drive = $env:GITHUB_WORKSPACE.Substring(0, 2)
           echo ::group::ntfs
-          fsutil fsinfo ntfsinfo C:
-          fsutil 8dot3name query C:
+          fsutil fsinfo ntfsinfo $drive
+          fsutil 8dot3name query $drive
           fsutil behavior query disablelastaccess
           echo ::endgroup::
           echo ::group::filters
           fltmc filters
-          fltmc instances -v C:
+          fltmc instances -v $drive
           echo ::endgroup::
 
-      - name: Start disk counters
+      - &windows_start_diskperf_step
+        name: Start disk counters
         id: diskperf
         background: true
         shell: pwsh
         run: |
           $counters = '\PhysicalDisk(*)\Avg. Disk sec/Write', '\PhysicalDisk(*)\Avg. Disk sec/Read',
             '\PhysicalDisk(*)\Disk Writes/sec', '\PhysicalDisk(*)\Disk Write Bytes/sec',
-            '\PhysicalDisk(*)\Disk Reads/sec', '\PhysicalDisk(*)\Avg. Disk Queue Length',
+            '\PhysicalDisk(*)\Disk Reads/sec', '\PhysicalDisk(*)\Disk Read Bytes/sec',
+            '\PhysicalDisk(*)\Avg. Disk Queue Length',
             '\PhysicalDisk(*)\% Idle Time', '\Cache\Dirty Pages', '\Cache\Lazy Write Flushes/sec',
             '\Cache\Lazy Write Pages/sec', '\Cache\Data Flushes/sec', '\Cache\Data Flush Pages/sec',
             '\Processor(_Total)\% Processor Time'
           Get-Counter -Counter $counters -SampleInterval 5 -Continuous | ForEach-Object {
             $t = ([DateTimeOffset]$_.Timestamp).ToUnixTimeMilliseconds() / 1000
-            $_.CounterSamples | ForEach-Object { "$t`t$($_.Path)`t$($_.CookedValue)" } | Add-Content diskperf.txt
+            $_.CounterSamples | ForEach-Object { "$t`t$($_.Path)`t$($_.CookedValue)" } | Add-Content diskperf.log
             if (Test-Path diskperf.stop) { exit 0 }
           }
 
-      # Keep each run's test directories as build\testrun-<label>, and the
-      # test logs as build\meson-logs\testlog-<label>.json.
       - name: Test world
         shell: python
         run: |
@@ -1253,49 +1353,58 @@ jobs:
           if not os.path.exists(r'C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll'):
               sys.exit(r'no OpenSSL DLLs in C:\Program Files\OpenSSL\bin')
           os.environ['PATH'] = r'C:\Program Files\OpenSSL\bin;' + os.environ['PATH']
-          order = ['nproc', '4'] if '${{ matrix.order }}' == 'nproc-first' else ['4', 'nproc']
-          base = ['meson', 'test', '--print-errorlogs', '--no-rebuild', '-C', 'build']
-          print('::group::test_setup', flush=True)
-          subprocess.run(base + ['--suite', 'setup', '--logbase', 'setup'], check=True)
-          print('::endgroup::', flush=True)
+          dirs = {'ntfs': 'build', 'refs': r'R:\build'}
+          order = ['ntfs', 'refs'] if '${{ matrix.order }}' == 'ntfs-first' else ['refs', 'ntfs']
           windows, failed = {}, []
           for label in order:
-              args = base + ['--no-suite', 'setup', '--logbase', f'testlog-{label}']
-              if label != 'nproc':
-                  args += ['--num-processes', label]
-              print(f'::group::tests, {label} at once', flush=True)
+              base = ['meson', 'test', '--print-errorlogs', '--no-rebuild', '-C', dirs[label]]
+              print(f'::group::{label}: test_setup', flush=True)
+              subprocess.run(base + ['--suite', 'setup', '--logbase', 'setup'], check=True)
+              print('::endgroup::', flush=True)
+              print(f'::group::{label}: tests', flush=True)
               start = time.time()
-              r = subprocess.run(args)
+              r = subprocess.run(base + ['--no-suite', 'setup'])
               windows[label] = (start, time.time())
               print('::endgroup::', flush=True)
-              print(f'{label} at once: {windows[label][1] - start:.0f}s, exit code {r.returncode}', flush=True)
-              os.rename(r'build\testrun', rf'build\testrun-{label}')
+              print(f'{label}: {windows[label][1] - start:.0f}s, exit code {r.returncode}', flush=True)
               if r.returncode != 0:
                   failed.append(label)
           json.dump(windows, open('test-windows.json', 'w'))
           if failed:
-              sys.exit(f'tests failed with {failed} at once')
+              sys.exit(f'tests failed on {failed}')
 
-      - name: Stop disk counters
+      - &windows_stop_diskperf_step
+        name: Stop disk counters
         if: ${{ always() }}
+        shell: cmd
         run: echo >diskperf.stop
 
       - wait: diskperf
 
-      - name: Compare the test runs
+      - &windows_compare_runs_step
+        name: Compare the test runs
         if: ${{ !cancelled() }}
         shell: python
         run: |
           import collections, glob, json, os, re, statistics
           windows = json.load(open('test-windows.json'))
-          samples = [l.rstrip('\n').split('\t') for l in open('diskperf.txt')]
+          series = collections.defaultdict(list)
+          for l in open('diskperf.log'):
+              t, path, v = l.rstrip('\n').split('\t')
+              series[path.split('\\', 3)[-1]].append((float(t), float(v)))
+          # The total of a rate over the run: each sample covers the interval
+          # since the previous one.
+          def total(path, start, end):
+              pts = sorted(series[path])
+              return sum(v1 * (t1 - t0) for (t0, _), (t1, v1) in zip(pts, pts[1:]) if start <= t1 <= end)
           ws = os.getcwd()[:2].lower()
           for label, (start, end) in windows.items():
               tests = {}
-              for l in open(rf'build\meson-logs\testlog-{label}.json'):
+              d = {'ntfs': 'build', 'refs': r'R:\build'}[label]
+              for l in open(rf'{d}\meson-logs\testlog.json'):
                   t = json.loads(l)
                   tests[t['name'].split(':', 1)[-1]] = {'wall': t['duration']}
-              for p in glob.glob(rf'build\testrun-{label}\*\*\resource_usage.json'):
+              for p in glob.glob(rf'{d}\testrun\*\*\resource_usage.json'):
                   u = json.load(open(p))
                   name = '/'.join(p.split('\\')[-3:-1])
                   if name in tests:
@@ -1303,7 +1412,7 @@ jobs:
               wall = sum(t['wall'] for t in tests.values() if 'cpu' in t)
               cpu = sum(t['cpu'] for t in tests.values() if 'cpu' in t)
               copies = []
-              for f in glob.glob(rf'build\testrun-{label}\**\regress_log_*', recursive=True):
+              for f in glob.glob(rf'{d}\testrun\**\regress_log_*', recursive=True):
                   L = open(f, encoding='utf-8', errors='replace').read().splitlines()
                   for i, l in enumerate(L):
                       if 'copying initdb template' in l:
@@ -1312,17 +1421,42 @@ jobs:
                               if mm:
                                   copies.append(float(mm.group(1)))
                                   break
-              print(f'=== {label} at once: {end - start:.0f}s; {len(tests)} tests, sum of wall {wall:.0f}s, '
+              print(f'=== {label}: {end - start:.0f}s; {len(tests)} tests, sum of wall {wall:.0f}s, '
                     f'CPU {cpu:.0f}s, CPU/wall {cpu / wall:.2f}; template copy median {statistics.median(copies):.2f}s')
-              vals = collections.defaultdict(list)
-              for t, path, v in samples:
-                  if start <= float(t) <= end:
-                      vals[path.split('\\', 3)[-1]].append(float(v))
+              vals = {}
+              for path, pts in series.items():
+                  v = [v for t, v in pts if start <= t <= end]
+                  if v:
+                      vals[path] = v
               for path, v in vals.items():
-                  if path.startswith('physicaldisk(') and ws not in path:
+                  if path.startswith('physicaldisk(') and ws not in path and 'r:' not in path:
                       continue
                   v = sorted(v)
                   print(f'  {path:58} median {statistics.median(v):12.4f}  p90 {v[int(len(v) * 0.9)]:12.4f}')
+              out = []
+              for path in sorted(series):
+                  if not path.endswith('/sec') or (path.startswith('physicaldisk(') and ws not in path and 'r:' not in path):
+                      continue
+                  tot = total(path, start, end)
+                  if 'bytes' in path:
+                      out.append(f'{path[:-4]}: {tot / 2**30:.1f} GB')
+                  elif 'pages' in path:
+                      out.append(f'{path[:-4]}: {tot * 4096 / 2**30:.1f} GB')
+                  else:
+                      out.append(f'{path[:-4]}: {tot:,.0f}')
+              print('  totals:\n    ' + '\n    '.join(out))
+
+      - &windows_copy_refs_logs_step
+        name: Copy the ReFS run's logs into the workspace
+        if: ${{ always() }}
+        shell: cmd
+        run: |
+          echo ::group::robocopy
+          robocopy R:\build\testrun build-refs\testrun *.log *.diffs regress_log_* /S /DCOPY:T /R:0 /W:0 /NFL /NP
+          set rc=%errorlevel%
+          echo ::endgroup::
+          if %rc% geq 8 exit 1
+          exit 0
 
       - *resmon_stop_step
       - wait: resmon
@@ -1333,15 +1467,22 @@ jobs:
 
 
   # Job: Windows - MinGW - Meson
+  #
+  # TESTING: as for the Visual Studio job, build in the workspace (NTFS) and
+  # on a ReFS partition and run all tests from both, on the same runners.
   windows-mingw:
-    name: Windows - MinGW - Meson
+    name: Windows - MinGW - Meson - ${{ matrix.runner }} - ${{ matrix.order }}
     needs: [setup, sanity-check]
     if: |
       !cancelled() &&
       needs.setup.outputs.mingw == 'true' &&
       needs.sanity-check.result != 'failure'
-    runs-on: ${{ needs.setup.outputs.runs_on_windows }}
-    timeout-minutes: 60
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+
+    strategy:
+      fail-fast: false
+      matrix: *windows_refs_matrix
     env:
       # Avoid port conflicts between concurrent tap tests
       PG_TEST_USE_UNIX_SOCKETS: 1
@@ -1440,27 +1581,66 @@ jobs:
 
       - *windows_setup_debugger_step
 
+      - *windows_create_refs_step
+
+      # TESTING: all jobs of the run would save the same cache key, so only
+      # restore.
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
 
       - name: Configure
         run: |
-          meson setup \
-            ${{env.MESON_COMMON_PG_CONFIG_ARGS}} \
-            -Db_pch=true \
-            ${{env.MESON_COMMON_FEATURES}} \
-            ${{env.MESON_FEATURES}} \
-            -DTAR=${{env.TAR}} \
-            build
+          for dir in build R:/build; do
+            meson setup \
+              ${{env.MESON_COMMON_PG_CONFIG_ARGS}} \
+              -Db_pch=true \
+              ${{env.MESON_COMMON_FEATURES}} \
+              ${{env.MESON_FEATURES}} \
+              -DTAR=${{env.TAR}} \
+              $dir
+          done
 
-      - name: Build
-        run: *ninja_build_cmd
+      - name: Build (NTFS)
+        run: |
+          ninja -C build ${{env.MBUILD_TARGET}}
+          ninja -C build -t missingdeps
 
-      - *ccache_decide_save_step
-      - *ccache_save_step
+      - name: Build (ReFS)
+        run: ninja -C R:/build ${{env.MBUILD_TARGET}}
+
+      - *windows_disk_info_step
+      - *windows_start_diskperf_step
 
       - name: Test world
-        run: *meson_test_world_cmd
+        run: |
+          declare -A dirs=([ntfs]=build [refs]=R:/build)
+          if [ '${{ matrix.order }}' = ntfs-first ]; then order='ntfs refs'; else order='refs ntfs'; fi
+          failed= json=
+          for label in $order; do
+            args="--print-errorlogs --no-rebuild -C ${dirs[$label]}"
+            echo "::group::$label: test_setup"
+            meson test $args --suite setup --logbase setup || exit 1
+            echo ::endgroup::
+            echo "::group::$label: tests"
+            start=$(date +%s.%N)
+            rc=0
+            meson test $args --no-suite setup || rc=$?
+            end=$(date +%s.%N)
+            echo ::endgroup::
+            awk "BEGIN { printf \"$label: %.0fs, exit code $rc\\n\", $end - $start }"
+            [ $rc = 0 ] || failed="$failed $label"
+            json="$json${json:+, }\"$label\": [$start, $end]"
+          done
+          echo "{$json}" > test-windows.json
+          if [ -n "$failed" ]; then
+            echo "tests failed on:$failed"
+            exit 1
+          fi
+
+      - *windows_stop_diskperf_step
+      - wait: diskperf
+      - *windows_compare_runs_step
+      - *windows_copy_refs_logs_step
 
       - *resmon_stop_step
       - wait: resmon
