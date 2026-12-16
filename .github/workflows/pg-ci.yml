@@ -991,29 +991,28 @@ jobs:
 
   # Job: Windows - Visual Studio
   #
-  # If we were to execute tests in this job serially, this would be the
-  # slowest job by a good margin. To avoid that, use a matrix in combination
-  # with meson test's --slice SLICE/NUM_SLICES mechanism to split the tests
-  # across two runners.
+  # TESTING: run all tests in one job on each kind of runner, once with
+  # meson's default test concurrency (one test per CPU) and once with 4
+  # tests at a time.
   windows-vs:
-    name: Windows - Visual Studio - Slice ${{ matrix.slice}}/${{ matrix.num_slices}}
+    name: Windows - Visual Studio - ${{ matrix.runner }} - ${{ matrix.concurrency }} tests at once
     needs: [setup, sanity-check]
     if: |
       !cancelled() &&
       needs.setup.outputs.windows == 'true' &&
       needs.sanity-check.result != 'failure'
-    runs-on: ${{ needs.setup.outputs.runs_on_windows }}
-    timeout-minutes: 60
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
 
-    # As described at the top of the task, split the tests across two runners
-    # for performance. The gains from additional concurrency diminish
-    # relatively quickly, due to each instance having to install dependencies
-    # and build postgres.
     strategy:
       fail-fast: false
       matrix:
-        num_slices: [2]
-        slice: [1, 2]
+        runner:
+          - windows-2025
+          - hosted-windows-2025-4core
+          - hosted-windows-2025-8core
+          - hosted-windows-2025-16core
+        concurrency: [default, 4]
 
     env:
       # Avoid port conflicts between concurrent tap tests
@@ -1207,13 +1206,46 @@ jobs:
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
+      # TESTING: show the disk setup and record disk and cache counters while
+      # the tests run.
+      - name: Disk info
+        shell: pwsh
+        run: |
+          echo ::group::volumes
+          Get-Volume | Format-Table -AutoSize | Out-String -Width 200
+          Get-Disk | Format-Table -AutoSize | Out-String -Width 200
+          Get-PhysicalDisk | Format-Table DeviceId,FriendlyName,MediaType,BusType,Size -AutoSize | Out-String -Width 200
+          Get-PhysicalDisk | Get-StorageAdvancedProperty | Format-Table -AutoSize | Out-String -Width 200
+          echo ::endgroup::
+          echo ::group::ntfs
+          fsutil fsinfo ntfsinfo C:
+          fsutil 8dot3name query C:
+          fsutil behavior query disablelastaccess
+          echo ::endgroup::
+          echo ::group::filters
+          fltmc filters
+          fltmc instances -v C:
+          echo ::endgroup::
+
+      - name: Start disk counters
+        id: diskperf
+        background: true
+        shell: pwsh
+        run: |
+          $counters = '\PhysicalDisk(*)\Avg. Disk sec/Write', '\PhysicalDisk(*)\Avg. Disk sec/Read',
+            '\PhysicalDisk(*)\Disk Writes/sec', '\PhysicalDisk(*)\Disk Write Bytes/sec',
+            '\PhysicalDisk(*)\Disk Reads/sec', '\PhysicalDisk(*)\Avg. Disk Queue Length',
+            '\PhysicalDisk(*)\% Idle Time', '\Cache\Dirty Pages', '\Cache\Lazy Write Flushes/sec',
+            '\Cache\Lazy Write Pages/sec', '\Cache\Data Flushes/sec', '\Cache\Data Flush Pages/sec'
+          Get-Counter -Counter $counters -SampleInterval 5 -Continuous | ForEach-Object {
+            $t = $_.Timestamp.ToString('o')
+            $_.CounterSamples | ForEach-Object { "$t`t$($_.Path)`t$($_.CookedValue)" } | Add-Content diskperf.txt
+            if (Test-Path diskperf.stop) { exit 0 }
+          }
+
       - name: Test world
         env:
-          # As described at the top of the task, split the tests across two
-          # runners for performance.  It's not the prettiest to implement this
-          # by prepending to MTEST_TARGET, but a more complicated solution
-          # doesn't seem worth it.
-          MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
+          MTEST_TARGET: ${{ matrix.concurrency != 'default' && format('--num-processes {0}', matrix.concurrency) || '' }} ${{env.MTEST_TARGET}}
           # The tests find the OpenSSL DLLs via PATH, where other software on
           # the image comes first with its own copies, e.g. MySQL.  Put the
           # directory of the OpenSSL the build uses first, so the tests use
@@ -1222,6 +1254,26 @@ jobs:
             if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
             set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
         run: *meson_test_world_cmd
+
+      - name: Stop disk counters
+        if: ${{ always() }}
+        run: echo >diskperf.stop
+
+      - wait: diskperf
+
+      - name: Summarize disk counters
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import collections, statistics
+          vals = collections.defaultdict(list)
+          for l in open('diskperf.txt'):
+              t, path, v = l.rstrip('\n').split('\t')
+              vals[path.split('\\', 3)[-1]].append(float(v))
+          print(f'{max(len(v) for v in vals.values())} samples, 5s apart, during the tests')
+          for path, v in vals.items():
+              v = sorted(v)
+              print(f'{path:60} median {statistics.median(v):12.4f}  p90 {v[int(len(v) * 0.9)]:12.4f}  max {v[-1]:12.4f}')
 
       - *resmon_stop_step
       - wait: resmon
