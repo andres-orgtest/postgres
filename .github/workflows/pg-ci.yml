@@ -991,29 +991,28 @@ jobs:
 
   # Job: Windows - Visual Studio
   #
-  # If we were to execute tests in this job serially, this would be the
-  # slowest job by a good margin. To avoid that, use a matrix in combination
-  # with meson test's --slice SLICE/NUM_SLICES mechanism to split the tests
-  # across two runners.
+  # TESTING: on each kind of runner, run all tests twice in the same job,
+  # once with meson's default test concurrency (one test per CPU) and once
+  # with 4 tests at a time.  Half of the jobs start with each.
   windows-vs:
-    name: Windows - Visual Studio - Slice ${{ matrix.slice}}/${{ matrix.num_slices}}
+    name: Windows - Visual Studio - ${{ matrix.runner }} - ${{ matrix.order }}
     needs: [setup, sanity-check]
     if: |
       !cancelled() &&
       needs.setup.outputs.windows == 'true' &&
       needs.sanity-check.result != 'failure'
-    runs-on: ${{ needs.setup.outputs.runs_on_windows }}
-    timeout-minutes: 60
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
 
-    # As described at the top of the task, split the tests across two runners
-    # for performance. The gains from additional concurrency diminish
-    # relatively quickly, due to each instance having to install dependencies
-    # and build postgres.
     strategy:
       fail-fast: false
       matrix:
-        num_slices: [2]
-        slice: [1, 2]
+        runner:
+          - windows-2025
+          - hosted-windows-2025-4core
+          - hosted-windows-2025-8core
+          - hosted-windows-2025-16core
+        order: [nproc-first, 4-first]
 
     env:
       # Avoid port conflicts between concurrent tap tests
@@ -1207,21 +1206,123 @@ jobs:
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
+      # TESTING: show the disk setup and record disk and cache counters while
+      # the tests run.
+      - name: Disk info
+        shell: pwsh
+        run: |
+          echo ::group::volumes
+          Get-Volume | Format-Table -AutoSize | Out-String -Width 200
+          Get-Disk | Format-Table -AutoSize | Out-String -Width 200
+          Get-PhysicalDisk | Format-Table DeviceId,FriendlyName,MediaType,BusType,Size -AutoSize | Out-String -Width 200
+          Get-PhysicalDisk | Get-StorageAdvancedProperty | Format-Table -AutoSize | Out-String -Width 200
+          echo ::endgroup::
+          echo ::group::ntfs
+          fsutil fsinfo ntfsinfo C:
+          fsutil 8dot3name query C:
+          fsutil behavior query disablelastaccess
+          echo ::endgroup::
+          echo ::group::filters
+          fltmc filters
+          fltmc instances -v C:
+          echo ::endgroup::
+
+      - name: Start disk counters
+        id: diskperf
+        background: true
+        shell: pwsh
+        run: |
+          $counters = '\PhysicalDisk(*)\Avg. Disk sec/Write', '\PhysicalDisk(*)\Avg. Disk sec/Read',
+            '\PhysicalDisk(*)\Disk Writes/sec', '\PhysicalDisk(*)\Disk Write Bytes/sec',
+            '\PhysicalDisk(*)\Disk Reads/sec', '\PhysicalDisk(*)\Avg. Disk Queue Length',
+            '\PhysicalDisk(*)\% Idle Time', '\Cache\Dirty Pages', '\Cache\Lazy Write Flushes/sec',
+            '\Cache\Lazy Write Pages/sec', '\Cache\Data Flushes/sec', '\Cache\Data Flush Pages/sec',
+            '\Processor(_Total)\% Processor Time'
+          Get-Counter -Counter $counters -SampleInterval 5 -Continuous | ForEach-Object {
+            $t = ([DateTimeOffset]$_.Timestamp).ToUnixTimeMilliseconds() / 1000
+            $_.CounterSamples | ForEach-Object { "$t`t$($_.Path)`t$($_.CookedValue)" } | Add-Content diskperf.txt
+            if (Test-Path diskperf.stop) { exit 0 }
+          }
+
+      # Keep each run's test directories as build\testrun-<label>, and the
+      # test logs as build\meson-logs\testlog-<label>.json.
       - name: Test world
-        env:
-          # As described at the top of the task, split the tests across two
-          # runners for performance.  It's not the prettiest to implement this
-          # by prepending to MTEST_TARGET, but a more complicated solution
-          # doesn't seem worth it.
-          MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
-          # The tests find the OpenSSL DLLs via PATH, where other software on
-          # the image comes first with its own copies, e.g. MySQL.  Put the
-          # directory of the OpenSSL the build uses first, so the tests use
-          # it, and the DLLs are found without searching most of PATH.
-          ADDITIONAL_SETUP: |
-            if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
-            set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
-        run: *meson_test_world_cmd
+        shell: python
+        run: |
+          import json, os, subprocess, sys, time
+          if not os.path.exists(r'C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll'):
+              sys.exit(r'no OpenSSL DLLs in C:\Program Files\OpenSSL\bin')
+          os.environ['PATH'] = r'C:\Program Files\OpenSSL\bin;' + os.environ['PATH']
+          order = ['nproc', '4'] if '${{ matrix.order }}' == 'nproc-first' else ['4', 'nproc']
+          base = ['meson', 'test', '--print-errorlogs', '--no-rebuild', '-C', 'build']
+          print('::group::test_setup', flush=True)
+          subprocess.run(base + ['--suite', 'setup', '--logbase', 'setup'], check=True)
+          print('::endgroup::', flush=True)
+          windows, failed = {}, []
+          for label in order:
+              args = base + ['--no-suite', 'setup', '--logbase', f'testlog-{label}']
+              if label != 'nproc':
+                  args += ['--num-processes', label]
+              print(f'::group::tests, {label} at once', flush=True)
+              start = time.time()
+              r = subprocess.run(args)
+              windows[label] = (start, time.time())
+              print('::endgroup::', flush=True)
+              print(f'{label} at once: {windows[label][1] - start:.0f}s, exit code {r.returncode}', flush=True)
+              os.rename(r'build\testrun', rf'build\testrun-{label}')
+              if r.returncode != 0:
+                  failed.append(label)
+          json.dump(windows, open('test-windows.json', 'w'))
+          if failed:
+              sys.exit(f'tests failed with {failed} at once')
+
+      - name: Stop disk counters
+        if: ${{ always() }}
+        run: echo >diskperf.stop
+
+      - wait: diskperf
+
+      - name: Compare the test runs
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import collections, glob, json, os, re, statistics
+          windows = json.load(open('test-windows.json'))
+          samples = [l.rstrip('\n').split('\t') for l in open('diskperf.txt')]
+          ws = os.getcwd()[:2].lower()
+          for label, (start, end) in windows.items():
+              tests = {}
+              for l in open(rf'build\meson-logs\testlog-{label}.json'):
+                  t = json.loads(l)
+                  tests[t['name'].split(':', 1)[-1]] = {'wall': t['duration']}
+              for p in glob.glob(rf'build\testrun-{label}\*\*\resource_usage.json'):
+                  u = json.load(open(p))
+                  name = '/'.join(p.split('\\')[-3:-1])
+                  if name in tests:
+                      tests[name]['cpu'] = u['user_s'] + u['system_s']
+              wall = sum(t['wall'] for t in tests.values() if 'cpu' in t)
+              cpu = sum(t['cpu'] for t in tests.values() if 'cpu' in t)
+              copies = []
+              for f in glob.glob(rf'build\testrun-{label}\**\regress_log_*', recursive=True):
+                  L = open(f, encoding='utf-8', errors='replace').read().splitlines()
+                  for i, l in enumerate(L):
+                      if 'copying initdb template' in l:
+                          for m in L[i + 1:]:
+                              mm = re.match(r'\[[\d:.]+\]\(([\d.]+)s\)', m)
+                              if mm:
+                                  copies.append(float(mm.group(1)))
+                                  break
+              print(f'=== {label} at once: {end - start:.0f}s; {len(tests)} tests, sum of wall {wall:.0f}s, '
+                    f'CPU {cpu:.0f}s, CPU/wall {cpu / wall:.2f}; template copy median {statistics.median(copies):.2f}s')
+              vals = collections.defaultdict(list)
+              for t, path, v in samples:
+                  if start <= float(t) <= end:
+                      vals[path.split('\\', 3)[-1]].append(float(v))
+              for path, v in vals.items():
+                  if path.startswith('physicaldisk(') and ws not in path:
+                      continue
+                  v = sorted(v)
+                  print(f'  {path:58} median {statistics.median(v):12.4f}  p90 {v[int(len(v) * 0.9)]:12.4f}')
 
       - *resmon_stop_step
       - wait: resmon
