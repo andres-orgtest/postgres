@@ -25,6 +25,20 @@
 #include <assert.h>
 #include <sys/stat.h>
 
+/*
+ * TESTING: whether to create files with FILE_ATTRIBUTE_TEMPORARY, which makes
+ * the cache manager write them out only when memory gets short.
+ */
+static bool
+create_temporary_files(void)
+{
+	static int	create_temporary = -1;
+
+	if (create_temporary < 0)
+		create_temporary = getenv("PG_TEST_FILE_ATTRIBUTE_TEMPORARY") != NULL;
+	return create_temporary;
+}
+
 static int
 openFlagsToCreateFileFlags(int openFlags)
 {
@@ -103,7 +117,8 @@ pgwin32_open_handle(const char *fileName, int fileFlags, bool backup_semantics)
 						   (backup_semantics ? FILE_FLAG_BACKUP_SEMANTICS : 0) |
 						   ((fileFlags & O_RANDOM) ? FILE_FLAG_RANDOM_ACCESS : 0) |
 						   ((fileFlags & O_SEQUENTIAL) ? FILE_FLAG_SEQUENTIAL_SCAN : 0) |
-						   ((fileFlags & _O_SHORT_LIVED) ? FILE_ATTRIBUTE_TEMPORARY : 0) |
+						   (((fileFlags & _O_SHORT_LIVED) || create_temporary_files()) ?
+							FILE_ATTRIBUTE_TEMPORARY : 0) |
 						   ((fileFlags & O_TEMPORARY) ? FILE_FLAG_DELETE_ON_CLOSE : 0) |
 						   ((fileFlags & O_DIRECT) ? FILE_FLAG_NO_BUFFERING : 0) |
 						   ((fileFlags & O_DSYNC) ? FILE_FLAG_WRITE_THROUGH : 0),
