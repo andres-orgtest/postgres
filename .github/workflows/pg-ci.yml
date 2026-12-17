@@ -995,8 +995,9 @@ jobs:
   # slowest job by a good margin. To avoid that, use a matrix in combination
   # with meson test's --slice SLICE/NUM_SLICES mechanism to split the tests
   # across two runners.
-  # TESTING: trace who causes synchronous writes on Windows, during a subset of
-  # the tests and while copying the initdb template, on each image
+  # TESTING: trace what makes processes wait for NTFS journal writes on
+  # Windows, during a subset of the tests and when deleting copies of the
+  # initdb template, on each image
   windows-vs:
     name: Windows - Visual Studio - ${{ matrix.runner }}
     needs: [setup, sanity-check]
@@ -1053,26 +1054,33 @@ jobs:
       - *pip_install_psutil_step
       - *resmon_start_step
 
-      # TESTING: build the trace analyzer, and check that tracing works,
+      # TESTING: build the trace analyzers, and check that tracing works,
       # before spending time on the build.  The traces are recorded on C:,
       # the workspace is on another disk.
       - name: Check tracing
         shell: pwsh
         run: |
+          $env:_NT_SYMBOL_PATH = "srv*$env:RUNNER_TEMP\symbols*https://msdl.microsoft.com/download/symbols"
+          Add-Content $env:GITHUB_ENV "_NT_SYMBOL_PATH=$env:_NT_SYMBOL_PATH"
           Get-Volume | Format-Table -AutoSize | Out-String -Width 200
-          dotnet build src/tools/ci/etl_flush -c Release
-          if ($LASTEXITCODE) { throw "building etl_flush failed: $LASTEXITCODE" }
+          foreach ($tool in 'etl_flush', 'etl_journal') {
+            dotnet build src/tools/ci/$tool -c Release
+            if ($LASTEXITCODE) { throw "building $tool failed: $LASTEXITCODE" }
+          }
           New-Item -ItemType Directory -Force C:\flushtrace, flushtrace | Out-Null
-          wpr -start src\tools\ci\file_io.wprp!FileIO -filemode -recordtempto C:\flushtrace
+          wpr -start src\tools\ci\journal.wprp!Journal -filemode -recordtempto C:\flushtrace
           if ($LASTEXITCODE) { throw "wpr -start failed: $LASTEXITCODE" }
-          robocopy src\include flushtrace-check /E /NJS /NJH /NFL /NDL /NP
+          robocopy src\include flushtrace-check /E /NJS /NJH /NFL /NDL /NP /R:0 /W:0
           if ($LASTEXITCODE -ne 1) { throw "robocopy failed: $LASTEXITCODE" }
+          Remove-Item -Recurse flushtrace-check
           wpr -stop C:\flushtrace\check.etl -skipPdbGen
           if ($LASTEXITCODE) { throw "wpr -stop failed: $LASTEXITCODE" }
-          dotnet run --no-build --project src/tools/ci/etl_flush -c Release -- C:\flushtrace\check.etl |
-            Tee-Object flushtrace\check.txt
-          if ($LASTEXITCODE) { throw "etl_flush failed: $LASTEXITCODE" }
-          Remove-Item -Recurse flushtrace-check, C:\flushtrace\check.etl
+          foreach ($tool in 'etl_flush', 'etl_journal') {
+            dotnet run --no-build --project src/tools/ci/$tool -c Release -- C:\flushtrace\check.etl |
+              Tee-Object flushtrace\check-$tool.txt
+            if ($LASTEXITCODE) { throw "$tool failed: $LASTEXITCODE" }
+          }
+          Remove-Item C:\flushtrace\check.etl
 
       - name: Sysinfo
         run: |
@@ -1230,10 +1238,20 @@ jobs:
         run: |
           meson test ${{env.MTEST_ARGS}} --suite setup --logbase setup
 
+      - name: NTFS settings of the workspace volume
+        shell: pwsh
+        run: |
+          $drive = $env:GITHUB_WORKSPACE.Substring(0, 2)
+          fsutil 8dot3name query $drive
+          fsutil behavior query disablelastaccess
+          # without a size, /L shows the size of the journal
+          chkdsk $drive /L
+          exit 0
+
       - name: Start tracing
         shell: pwsh
         run: |
-          wpr -start src\tools\ci\file_io.wprp!FileIO -filemode -recordtempto C:\flushtrace
+          wpr -start src\tools\ci\journal.wprp!Journal -filemode -recordtempto C:\flushtrace
           if ($LASTEXITCODE) { throw "wpr -start failed: $LASTEXITCODE" }
 
       - name: Test subset
@@ -1266,43 +1284,80 @@ jobs:
           dotnet run --no-build --project src/tools/ci/etl_flush -c Release -- C:\flushtrace\tests.etl |
             Tee-Object flushtrace\tests.txt
           if ($LASTEXITCODE) { throw "etl_flush failed: $LASTEXITCODE" }
+          dotnet run --no-build --project src/tools/ci/etl_journal -c Release -- C:\flushtrace\tests.etl |
+            Tee-Object flushtrace\tests-journal.txt
+          if ($LASTEXITCODE) { throw "etl_journal failed: $LASTEXITCODE" }
 
-      # TESTING: trace copying the initdb template three times with robocopy,
-      # as the tests do, and with PostgreSQL::Test::RecursiveCopy, which uses
-      # perl's File::Copy, in separate traces.  Wait for the lazy writer to
-      # write the copies out before stopping each trace.
-      - name: Trace template copies
+      # TESTING: trace deleting copies of the initdb template with
+      # File::Path, which deletes the temporary directories of the TAP tests:
+      # - one copy, written out by the lazy writer before
+      # - ten copies, deleted by one process
+      # - one copy, deleted right after copying it, before it is written out
+      # - four copies, deleted by four processes at once
+      - name: Trace deletions
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $template = 'build\tmp_install\initdb-template'
-          Get-ChildItem -Recurse -File $template | Measure-Object -Sum Length |
-            Format-Table Count, Sum -AutoSize
-          $copy = [ordered]@{
-            robocopy = {
-              param($dst)
-              robocopy /E /NJS /NJH /NFL /NDL /NP $template $dst
-              if ($LASTEXITCODE -ne 1) { throw "robocopy failed: $LASTEXITCODE" }
-            }
-            perl = {
-              param($dst)
-              perl -Isrc/test/perl -MPostgreSQL::Test::RecursiveCopy -e 'PostgreSQL::Test::RecursiveCopy::copypath(@ARGV)' $template $dst
-              if ($LASTEXITCODE) { throw "perl copy failed: $LASTEXITCODE" }
-            }
+          $files = (Get-ChildItem -Recurse -File $template).Count
+          $dirs = (Get-ChildItem -Recurse -Directory $template).Count
+          "template: $files files, $dirs directories"
+          Set-Content deltrees.pl @'
+          use File::Path qw(remove_tree);
+          remove_tree(@ARGV, { error => \my $err });
+          die map({ join(': ', %$_) . "\n" } @$err) if @$err;
+          '@
+
+          function Copy-Template([string]$dst) {
+            robocopy $template $dst /E /NJS /NJH /NFL /NDL /NP /R:0 /W:0 | Out-Null
+            if ($LASTEXITCODE -ne 1) { throw "robocopy failed: $LASTEXITCODE" }
           }
-          foreach ($method in $copy.Keys) {
-            wpr -start src\tools\ci\file_io.wprp!FileIO -filemode -recordtempto C:\flushtrace
+          function Remove-Trees([string[]]$dsts) {
+            perl deltrees.pl @dsts
+            if ($LASTEXITCODE) { throw "deleting failed: $LASTEXITCODE" }
+          }
+          function Trace-Scenario([string]$name, [scriptblock]$action) {
+            wpr -start src\tools\ci\journal.wprp!Journal -filemode -recordtempto C:\flushtrace
             if ($LASTEXITCODE) { throw "wpr -start failed: $LASTEXITCODE" }
-            foreach ($i in 1..3) {
-              $t = Measure-Command { & $copy[$method] "copytest\$method-$i" }
-              '{0} copy {1}: {2:N2}s' -f $method, $i, $t.TotalSeconds
-            }
-            Start-Sleep 15
-            wpr -stop C:\flushtrace\copy-$method.etl -skipPdbGen
+            $t = Measure-Command { & $action }
+            # include the writes following the deletions
+            Start-Sleep 5
+            wpr -stop C:\flushtrace\$name.etl -skipPdbGen
             if ($LASTEXITCODE) { throw "wpr -stop failed: $LASTEXITCODE" }
-            dotnet run --no-build --project src/tools/ci/etl_flush -c Release -- C:\flushtrace\copy-$method.etl |
-              Tee-Object flushtrace\copy-$method.txt
+            "::group::${name}: {0:N2}s" -f $t.TotalSeconds
+            dotnet run --no-build --project src/tools/ci/etl_flush -c Release -- C:\flushtrace\$name.etl > flushtrace\$name.txt
             if ($LASTEXITCODE) { throw "etl_flush failed: $LASTEXITCODE" }
+            dotnet run --no-build --project src/tools/ci/etl_journal -c Release -- C:\flushtrace\$name.etl |
+              Tee-Object flushtrace\$name-journal.txt
+            if ($LASTEXITCODE) { throw "etl_journal failed: $LASTEXITCODE" }
+            '::endgroup::'
+            '{0}: {1:N2}s' -f $name, $t.TotalSeconds
+            Remove-Item C:\flushtrace\$name.etl
+          }
+
+          Copy-Template deltest\one
+          Start-Sleep 20
+          Trace-Scenario delete-one { Remove-Trees deltest\one }
+
+          $ten = 1..10 | ForEach-Object { "deltest\ten-$_" }
+          $ten | ForEach-Object { Copy-Template $_ }
+          Start-Sleep 30
+          Trace-Scenario delete-ten { Remove-Trees $ten }
+
+          Trace-Scenario copy-delete-one {
+            Copy-Template deltest\fresh
+            Remove-Trees deltest\fresh
+          }
+
+          $four = 1..4 | ForEach-Object { "deltest\four-$_" }
+          $four | ForEach-Object { Copy-Template $_ }
+          Start-Sleep 20
+          Trace-Scenario delete-four-at-once {
+            $procs = $four | ForEach-Object { [Diagnostics.Process]::Start('perl', "deltrees.pl $_") }
+            foreach ($p in $procs) {
+              $p.WaitForExit()
+              if ($p.ExitCode) { throw "deleting failed: $($p.ExitCode)" }
+            }
           }
 
       - name: Upload trace summaries
