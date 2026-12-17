@@ -995,25 +995,22 @@ jobs:
   # slowest job by a good margin. To avoid that, use a matrix in combination
   # with meson test's --slice SLICE/NUM_SLICES mechanism to split the tests
   # across two runners.
+  # TESTING: trace who causes synchronous writes on Windows, during a subset of
+  # the tests and while copying the initdb template, on each image
   windows-vs:
-    name: Windows - Visual Studio - Slice ${{ matrix.slice}}/${{ matrix.num_slices}}
+    name: Windows - Visual Studio - ${{ matrix.runner }}
     needs: [setup, sanity-check]
     if: |
       !cancelled() &&
       needs.setup.outputs.windows == 'true' &&
       needs.sanity-check.result != 'failure'
-    runs-on: ${{ needs.setup.outputs.runs_on_windows }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
 
-    # As described at the top of the task, split the tests across two runners
-    # for performance. The gains from additional concurrency diminish
-    # relatively quickly, due to each instance having to install dependencies
-    # and build postgres.
     strategy:
       fail-fast: false
       matrix:
-        num_slices: [2]
-        slice: [1, 2]
+        runner: [windows-2022, windows-2025]
 
     env:
       # Avoid port conflicts between concurrent tap tests
@@ -1055,6 +1052,27 @@ jobs:
       - *checkout_step
       - *pip_install_psutil_step
       - *resmon_start_step
+
+      # TESTING: build the trace analyzer, and check that tracing works,
+      # before spending time on the build.  The traces are recorded on C:,
+      # the workspace is on another disk.
+      - name: Check tracing
+        shell: pwsh
+        run: |
+          Get-Volume | Format-Table -AutoSize | Out-String -Width 200
+          dotnet build src/tools/ci/etl_flush -c Release
+          if ($LASTEXITCODE) { throw "building etl_flush failed: $LASTEXITCODE" }
+          New-Item -ItemType Directory -Force C:\flushtrace, flushtrace | Out-Null
+          wpr -start src\tools\ci\file_io.wprp!FileIO -filemode -recordtempto C:\flushtrace
+          if ($LASTEXITCODE) { throw "wpr -start failed: $LASTEXITCODE" }
+          robocopy src\include flushtrace-check /E /NJS /NJH /NFL /NDL /NP
+          if ($LASTEXITCODE -ne 1) { throw "robocopy failed: $LASTEXITCODE" }
+          wpr -stop C:\flushtrace\check.etl -skipPdbGen
+          if ($LASTEXITCODE) { throw "wpr -stop failed: $LASTEXITCODE" }
+          dotnet run --no-build --project src/tools/ci/etl_flush -c Release -- C:\flushtrace\check.etl |
+            Tee-Object flushtrace\check.txt
+          if ($LASTEXITCODE) { throw "etl_flush failed: $LASTEXITCODE" }
+          Remove-Item -Recurse flushtrace-check, C:\flushtrace\check.etl
 
       - name: Sysinfo
         run: |
@@ -1207,21 +1225,93 @@ jobs:
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
-      - name: Test world
+      # TESTING: run a subset of the tests, tracing them after the setup
+      - name: Test setup
+        run: |
+          meson test ${{env.MTEST_ARGS}} --suite setup --logbase setup
+
+      - name: Start tracing
+        shell: pwsh
+        run: |
+          wpr -start src\tools\ci\file_io.wprp!FileIO -filemode -recordtempto C:\flushtrace
+          if ($LASTEXITCODE) { throw "wpr -start failed: $LASTEXITCODE" }
+
+      - name: Test subset
         env:
-          # As described at the top of the task, split the tests across two
-          # runners for performance.  It's not the prettiest to implement this
-          # by prepending to MTEST_TARGET, but a more complicated solution
-          # doesn't seem worth it.
-          MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
-          # The tests find the OpenSSL DLLs via PATH, where other software on
-          # the image comes first with its own copies, e.g. MySQL.  Put the
-          # directory of the OpenSSL the build uses first, so the tests use
-          # it, and the DLLs are found without searching most of PATH.
-          ADDITIONAL_SETUP: |
-            if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
-            set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
-        run: *meson_test_world_cmd
+          MTEST_TARGET: >-
+            regress/regress
+            isolation/isolation
+            initdb/001_initdb
+            pg_basebackup/010_pg_basebackup
+            pg_dump/002_pg_dump
+            pg_rewind/001_basic
+            pg_upgrade/002_pg_upgrade
+            recovery/001_stream_rep
+            recovery/009_twophase
+            subscription/001_rep_changes
+        run: |
+          rem The tests find the OpenSSL DLLs via PATH, where other software
+          rem on the image comes first with its own copies, e.g. MySQL.
+          if not exist "C:\Program Files\OpenSSL\bin\libcrypto-3-x64.dll" (echo no OpenSSL DLLs in C:\Program Files\OpenSSL\bin & exit /b 1)
+          set "PATH=C:\Program Files\OpenSSL\bin;%PATH%"
+          meson test ${{env.MTEST_ARGS}} --no-suite setup ${{env.MTEST_TARGET}}
+
+      - name: Stop tracing
+        if: ${{ always() }}
+        shell: pwsh
+        run: |
+          wpr -stop C:\flushtrace\tests.etl -skipPdbGen
+          if ($LASTEXITCODE) { throw "wpr -stop failed: $LASTEXITCODE" }
+          Get-Item C:\flushtrace\tests.etl | Format-Table Name, Length -AutoSize
+          dotnet run --no-build --project src/tools/ci/etl_flush -c Release -- C:\flushtrace\tests.etl |
+            Tee-Object flushtrace\tests.txt
+          if ($LASTEXITCODE) { throw "etl_flush failed: $LASTEXITCODE" }
+
+      # TESTING: trace copying the initdb template three times with robocopy,
+      # as the tests do, and with PostgreSQL::Test::RecursiveCopy, which uses
+      # perl's File::Copy, in separate traces.  Wait for the lazy writer to
+      # write the copies out before stopping each trace.
+      - name: Trace template copies
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $template = 'build\tmp_install\initdb-template'
+          Get-ChildItem -Recurse -File $template | Measure-Object -Sum Length |
+            Format-Table Count, Sum -AutoSize
+          $copy = [ordered]@{
+            robocopy = {
+              param($dst)
+              robocopy /E /NJS /NJH /NFL /NDL /NP $template $dst
+              if ($LASTEXITCODE -ne 1) { throw "robocopy failed: $LASTEXITCODE" }
+            }
+            perl = {
+              param($dst)
+              perl -Isrc/test/perl -MPostgreSQL::Test::RecursiveCopy -e 'PostgreSQL::Test::RecursiveCopy::copypath(@ARGV)' $template $dst
+              if ($LASTEXITCODE) { throw "perl copy failed: $LASTEXITCODE" }
+            }
+          }
+          foreach ($method in $copy.Keys) {
+            wpr -start src\tools\ci\file_io.wprp!FileIO -filemode -recordtempto C:\flushtrace
+            if ($LASTEXITCODE) { throw "wpr -start failed: $LASTEXITCODE" }
+            foreach ($i in 1..3) {
+              $t = Measure-Command { & $copy[$method] "copytest\$method-$i" }
+              '{0} copy {1}: {2:N2}s' -f $method, $i, $t.TotalSeconds
+            }
+            Start-Sleep 15
+            wpr -stop C:\flushtrace\copy-$method.etl -skipPdbGen
+            if ($LASTEXITCODE) { throw "wpr -stop failed: $LASTEXITCODE" }
+            dotnet run --no-build --project src/tools/ci/etl_flush -c Release -- C:\flushtrace\copy-$method.etl |
+              Tee-Object flushtrace\copy-$method.txt
+            if ($LASTEXITCODE) { throw "etl_flush failed: $LASTEXITCODE" }
+          }
+
+      - name: Upload trace summaries
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: flushtrace-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: flushtrace/
+          if-no-files-found: ignore
 
       - *resmon_stop_step
       - wait: resmon

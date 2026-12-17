@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WPR profile recording file system requests (including flushes and the
+  options files are opened with), the writes and flushes reaching the disks,
+  and the process, thread and file name events needed to attribute them.
+  No stacks, to keep the trace of a test run manageable.
+
+  Usage: wpr -start file_io.wprp!FileIO -filemode
+-->
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <SystemCollector Id="SystemCollector" Name="WPR File IO Collector">
+      <BufferSize Value="1024"/>
+      <Buffers Value="256"/>
+    </SystemCollector>
+    <SystemProvider Id="SystemProvider">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="FileIOInit"/>
+        <Keyword Value="Filename"/>
+        <Keyword Value="DiskIO"/>
+      </Keywords>
+    </SystemProvider>
+    <Profile Id="FileIO.Verbose.File" Name="FileIO"
+             Description="File system requests and disk I/O" LoggingMode="File"
+             DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="SystemCollector">
+          <SystemProviderId Value="SystemProvider"/>
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>
